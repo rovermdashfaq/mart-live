@@ -75,6 +75,7 @@ jobs:
             private val prefs by lazy { getSharedPreferences("mart", MODE_PRIVATE) }
             private var x = 1280f
             private var x2 = 1080f
+            private val kalpurush by lazy { Typeface.createFromAsset(assets, "kalpurush.ttf") }
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
             private fun get(k: String, d: String = "") = prefs.getString(k, def[k] ?: d) ?: d
@@ -93,6 +94,11 @@ jobs:
               button("সেটিংস") { settings() }
               button("লোগো") { pick(2) }
               button("ব্যাজ") { pick(3) }
+              button("বুলেটিন") { if (stream != null) toggleBulletin() }
+              button("অনলাইন লেয়ার") { online() }
+              for (i in 1..3) button("লেয়ার " + i) { pick(10 + i) }
+              lateinit var rec: Button
+              rec = button("রেকর্ড") { record(rec) }
               button("নেমপ্লেট") { plateAt = SystemClock.elapsedRealtime() }
               button("ক্যামেরা") { (stream?.videoSource as? Camera2Source)?.switchCamera() }
               var muted = false
@@ -128,17 +134,22 @@ jobs:
               stream = s
               preview()
               s.getGlInterface().addFilter(overlay)
+              s.getGlInterface().addFilter(layers[0])
+              s.getGlInterface().addFilter(strip)
+              s.getGlInterface().addFilter(layers[1])
+              s.getGlInterface().addFilter(layers[2])
+              s.getGlInterface().addFilter(clock)
               s.getGlInterface().addFilter(badgeLayer)
               s.getGlInterface().addFilter(logoLayer)
               s.getGlInterface().addFilter(plate)
               s.getGlInterface().addFilter(ticker)
               drawOverlay()
               overlay.setScale(100f, 100f); overlay.setPosition(0f, 0f)
-              drawBadge(); drawPlate(); loadLogo()
+              drawBadge(); drawPlate(); loadLogo(); loadLayers()
               drawTicker()
               ticker.setScale(100f, 18.33f); ticker.setPosition(0f, 81.67f)
               handler.post(object : Runnable {
-                override fun run() { drawTicker(); animate(); handler.postDelayed(this, 50) }
+                override fun run() { if (bulletin) ticker.setImage(blank()) else drawTicker(); animate(); animateBulletin(); handler.postDelayed(this, 50) }
               })
             }
 
@@ -152,6 +163,8 @@ jobs:
               "label" to "শিরোনাম", "ticker" to "প্রথম খবর এখানে লিখুন", "program" to "MART বুলেটিন",
               "ticker2" to "বিস্তারিত জানতে চোখ রাখুন আমাদের পেজে", "color" to "#E0303C",
               "speed" to "6", "delay" to "5", "hold" to "3", "chroma" to "100",
+              "head1" to "বাংলাদেশ স্কাউটস রোভার অঞ্চলের নতুন আপডেট...",
+              "head2" to "বিস্তারিত জানতে চোখ রাখুন আমাদের পরবর্তী বুলেটিনে...", "hspeed" to "2.5",
               "logosize" to "160", "badgesize" to "300")
 
             private fun color() = try { Color.parseColor(get("color")) } catch (e: Exception) { Color.RED }
@@ -230,7 +243,7 @@ jobs:
               val uri = Uri.parse(get("logo"))
               val size = num("logosize").coerceAtMost(320f)
               val tol = num("chroma").toInt()
-              val video = contentResolver.getType(uri)?.startsWith("video") == true
+              val video = contentResolver.getType(uri)?.startsWith("video") == true || uri.path?.endsWith(".mp4") == true
               fun fit(b: Bitmap): Bitmap {
                 val f = size / maxOf(b.width, b.height)
                 return Bitmap.createScaledBitmap(b, maxOf(1, (b.width * f).toInt()), maxOf(1, (b.height * f).toInt()), true)
@@ -339,8 +352,10 @@ jobs:
               val now = java.util.Date()
               rect(c, 0f, 0f, 1280f, 72f, Color.WHITE)
               rect(c, 0f, 72f, 1280f, 132f, Color.BLACK)
+              paint.typeface = kalpurush
               x = scroll(c, get("ticker"), x, 170f, 1280f, 50f, 36f, Color.BLACK)
               x2 = scroll(c, get("ticker2"), x2, 210f, 1080f, 113f, 30f, Color.WHITE)
+              paint.typeface = null
               rect(c, 0f, 0f, 170f, 72f, color())
               text(c, get("label"), 16f, 49f, 36f, Color.WHITE, 140f)
               rect(c, 0f, 72f, 210f, 132f, color())
@@ -360,6 +375,9 @@ jobs:
                 "logosize" to "লোগোর সাইজ", "badgesize" to "গোল ব্যাজের সাইজ",
                 "delay" to "কত সেকেন্ড পরে নেমপ্লেট আসবে", "hold" to "নেমপ্লেট কত সেকেন্ড থাকবে",
                 "chroma" to "ক্রোমা কি মাত্রা (৩০-৩০০, ইংরেজি সংখ্যা)",
+                "head1" to "বুলেটিন: উপরের শিরোনাম", "head2" to "বুলেটিন: নিচের শিরোনাম",
+                "hspeed" to "বুলেটিন: স্ক্রল গতি", "start" to "শুরুর সময় 07:00:00 PM (খালি = এখনকার সময়)",
+                "date" to "তারিখ dd-mm-yyyy (খালি = আগামী বৃহস্পতিবার)",
                 "server" to "সার্ভার (খালি রাখলে YouTube)", "key" to "স্ট্রিম কী"
               ).map { (k, h) ->
                 form.addView(TextView(this).apply { text = h })
@@ -376,7 +394,159 @@ jobs:
                 }.show()
             }
 
-            private fun refresh() { drawOverlay(); drawBadge(); drawPlate(); loadLogo() }
+            private val layers = List(3) { ImageFilterRender() }
+            private val strip = ImageFilterRender()
+            private val clock = ImageFilterRender()
+            private var bulletin = false
+            private var introAt = 0L
+            private var outroAt = 0L
+            private var lastAt = 0L
+            private var hx1 = 1920f
+            private var hx2 = 1920f
+
+            private fun loadLayers() {
+              layers.forEachIndexed { i, f ->
+                var out = blank()
+                val u = get("layer" + (i + 1))
+                if (bulletin && u.isNotEmpty()) try {
+                  contentResolver.openInputStream(Uri.parse(u))?.use { BitmapFactory.decodeStream(it) }?.let {
+                    val b = Bitmap.createScaledBitmap(it, 1280, 720, true).copy(Bitmap.Config.ARGB_8888, false)
+                    val px = IntArray(1280 * 720)
+                    b.getPixels(px, 0, 1280, 0, 0, 1280, 720)
+                    for (n in px.indices) {
+                      val c = px[n]
+                      val g = Color.green(c)
+                      if (g > 120 && g > Color.red(c) * 1.4f && g > Color.blue(c) * 1.4f) px[n] = 0
+                    }
+                    out = Bitmap.createBitmap(px, 1280, 720, Bitmap.Config.ARGB_8888)
+                  }
+                } catch (e: Exception) { toast("লেয়ার খোলা গেল না") }
+                f.setImage(out)
+                place(f, 0f, 0f, 1280f, 720f)
+              }
+              if (!bulletin) { strip.setImage(blank()); clock.setImage(blank()) }
+            }
+
+            private fun toggleBulletin() {
+              val now = SystemClock.elapsedRealtime()
+              if (!bulletin) {
+                bulletin = true; introAt = now; outroAt = 0L; hx1 = 1920f; hx2 = 1920f
+                loadLayers()
+              } else if (outroAt == 0L) outroAt = now
+            }
+
+            private fun dateText(): String {
+              if (get("date").isNotEmpty()) return get("date")
+              val c = java.util.Calendar.getInstance()
+              do c.add(java.util.Calendar.DATE, 1)
+              while (c.get(java.util.Calendar.DAY_OF_WEEK) != java.util.Calendar.THURSDAY)
+              return java.text.SimpleDateFormat("dd-MM-yyyy", java.util.Locale.US).format(c.time)
+            }
+
+            private fun timeText(now: Long): String {
+              val f = java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US)
+              val start = try { f.parse(get("start")) } catch (e: Exception) { null }
+              return f.format(if (start == null) java.util.Date() else java.util.Date(start.time + now - introAt))
+            }
+
+            private fun animateBulletin() {
+              val now = SystemClock.elapsedRealtime()
+              val dt = (now - lastAt).coerceAtMost(100L) / 1000f
+              lastAt = now
+              if (!bulletin) return
+              if (outroAt > 0 && now - outroAt > 1600) { bulletin = false; loadLayers(); return }
+              val t = (now - introAt) / 1000f
+              val u = if (outroAt > 0) (now - outroAt) / 1000f else 0f
+              fun part(v: Float, from: Float, len: Float) = ((v - from) / len).coerceIn(0f, 1f)
+              fun out(v: Float) = 1 - (1 - v) * (1 - v) * (1 - v)
+              fun inn(v: Float) = v * v * v
+              val x2 = -600 * (1 - out(part(t, 0f, .5f))) - 600 * inn(part(u, 1f, .5f))
+              val x1 = -1920 * (1 - out(part(t, .4f, .4f))) - 1920 * inn(part(u, .5f, .5f))
+              val x3 = 600 * (1 - out(part(t, .6f, .5f))) + 600 * inn(part(u, 0f, .5f))
+              val k = 2f / 3
+              listOf(x1, x2, x3).forEachIndexed { i, x -> place(layers[i], x * k, 0f, 1280f, 720f) }
+
+              val h = Bitmap.createBitmap(1920, 140, Bitmap.Config.ARGB_8888)
+              val c = Canvas(h)
+              paint.typeface = Typeface.create(kalpurush, Typeface.BOLD)
+              paint.textSize = 50f; paint.color = Color.BLACK
+              c.drawText(get("head1"), hx1, 62f, paint)
+              val w1 = paint.measureText(get("head1"))
+              paint.typeface = kalpurush
+              paint.textSize = 40f; paint.color = Color.WHITE
+              c.drawText(get("head2"), hx2, 128f, paint)
+              val w2 = paint.measureText(get("head2"))
+              paint.typeface = null
+              val v = num("hspeed") * 60 * dt
+              if (t > .6f) { hx1 -= v; hx2 -= v * .9f }
+              if (hx1 < -w1 - 50) hx1 = 1970f
+              if (hx2 < -w2 - 50) hx2 = 1970f
+              strip.setImage(Bitmap.createScaledBitmap(h, 1280, 94, true))
+              place(strip, x1 * k, 626f, 1280f, 94f)
+
+              val cyc = (now - introAt) % 30000
+              val date = cyc >= 20000
+              val a = if (now - introAt < 500) 1f else ((if (date) cyc - 20000 else cyc) / 500f).coerceAtMost(1f)
+              val b = Bitmap.createBitmap(300, 70, Bitmap.Config.ARGB_8888)
+              paint.textSize = 35f; paint.color = Color.WHITE; paint.textAlign = Paint.Align.CENTER
+              paint.alpha = (255 * a).toInt()
+              Canvas(b).drawText(if (date) dateText() else timeText(now), 150f + 100 * (1 - a), 47f, paint)
+              paint.textAlign = Paint.Align.LEFT; paint.alpha = 255
+              clock.setImage(b)
+              place(clock, (1647 + x3) * k, 948 * k, 200f, 70 * k)
+            }
+
+            private fun online() {
+              toast("অনলাইন থেকে লেয়ার ও লোগো আনা হচ্ছে…")
+              Thread {
+                try {
+                  val url = "https://firestore.googleapis.com/v1/projects/rover-bulletin-headlines/databases/(default)/documents/layers/bulletinLayers?key=AIzaSyArTcWEV4574JaDce_86yOcqu4REv83n1A"
+                  val f = org.json.JSONObject(java.net.URL(url).readText()).getJSONObject("fields")
+                  val e = prefs.edit()
+                  fun save(key: String, data: String, ext: String) {
+                    if (data.length < 100) return
+                    val file = java.io.File(filesDir, key + ext)
+                    if (data.startsWith("data:")) file.writeBytes(android.util.Base64.decode(data.substringAfter(","), 0))
+                    else file.writeBytes(java.net.URL(data).readBytes())
+                    e.putString(key, Uri.fromFile(file).toString())
+                  }
+                  for (i in 1..3) save("layer$i", f.optJSONObject("layer$i")?.optString("stringValue") ?: "", ".png")
+                  f.optJSONObject("logo")?.optJSONObject("mapValue")?.optJSONObject("fields")?.let { l ->
+                    val video = l.optJSONObject("type")?.optString("stringValue") == "video"
+                    val v = l.optJSONObject(if (video) "url" else "data")?.optString("stringValue") ?: ""
+                    if (!v.contains("youtu")) save("logo", v, if (video) ".mp4" else ".png")
+                  }
+                  e.apply()
+                  runOnUiThread { if (stream != null) { loadLayers(); loadLogo() }; toast("আনা হয়েছে") }
+                } catch (e: Exception) { toast("আনা গেল না: " + e.message) }
+              }.start()
+            }
+
+            private var recording: java.io.File? = null
+            private fun record(btn: Button) {
+              val s = stream ?: return
+              val old = recording
+              if (old == null) {
+                val f = java.io.File(getExternalFilesDir(null), "mart_" + System.currentTimeMillis() + ".mp4")
+                s.startRecord(f.absolutePath) {}
+                recording = f
+                btn.text = "রেকর্ড বন্ধ"
+                return
+              }
+              s.stopRecord()
+              recording = null
+              btn.text = "রেকর্ড"
+              if (Build.VERSION.SDK_INT < 29) { toast("সেভ: " + old.absolutePath); return }
+              val v = android.content.ContentValues()
+              v.put("_display_name", old.name); v.put("mime_type", "video/mp4"); v.put("relative_path", "Movies/MARTLive")
+              contentResolver.insert(android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v)?.let { u ->
+                contentResolver.openOutputStream(u)?.use { o -> old.inputStream().use { it.copyTo(o) } }
+                old.delete()
+                toast("Movies/MARTLive ফোল্ডারে সেভ হয়েছে")
+              }
+            }
+
+            private fun refresh() { drawOverlay(); drawBadge(); drawPlate(); loadLogo(); loadLayers() }
 
             private fun pick(code: Int) = startActivityForResult(
               Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,
@@ -404,7 +574,7 @@ jobs:
             override fun onActivityResult(req: Int, res: Int, data: Intent?) {
               val uri = data?.data ?: return
               contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-              prefs.edit().putString(if (req == 3) "badge" else "logo", uri.toString()).apply()
+              prefs.edit().putString(if (req > 10) "layer" + (req - 10) else if (req == 3) "badge" else "logo", uri.toString()).apply()
               if (stream != null) refresh()
             }
 
@@ -446,6 +616,12 @@ jobs:
             }
           }
           EOF
+      - name: Add Kalpurush font
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL https://banglawebfonts.pages.dev/fonts/kalpurush/kalpurush-regular.woff2 -o k.woff2
+          pip install fonttools brotli
+          python3 -c "from fontTools.ttLib import woff2; woff2.decompress('k.woff2','app/src/main/assets/kalpurush.ttf')"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
