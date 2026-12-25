@@ -36,7 +36,7 @@ jobs:
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.CAMERA"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-            <application android:label="MART Live" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+            <application android:largeHeap="true" android:label="MART Live" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
               <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape"
                 android:configChanges="orientation|screenSize|keyboardHidden">
                 <intent-filter>
@@ -83,6 +83,16 @@ jobs:
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
               window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+              val old = Thread.getDefaultUncaughtExceptionHandler()
+              Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                prefs.edit().putString("crash", e.stackTraceToString().take(1500)).commit()
+                old?.uncaughtException(t, e)
+              }
+              if (get("crash").isNotEmpty()) {
+                AlertDialog.Builder(this).setTitle("আগের ক্র্যাশ (স্ক্রিনশট দিন)").setMessage(get("crash"))
+                  .setPositiveButton("ঠিক আছে", null).show()
+                prefs.edit().remove("crash").apply()
+              }
               surface = SurfaceView(this)
               surface.holder.addCallback(this)
               surface.setOnTouchListener { _, e -> if (stream != null) touch(e); true }
@@ -143,13 +153,14 @@ jobs:
               s.getGlInterface().addFilter(logoLayer)
               s.getGlInterface().addFilter(plate)
               s.getGlInterface().addFilter(ticker)
+              s.getGlInterface().addFilter(liveLayer)
               drawOverlay()
               overlay.setScale(100f, 100f); overlay.setPosition(0f, 0f)
               drawBadge(); drawPlate(); loadLogo(); loadLayers()
               drawTicker()
               ticker.setScale(100f, 18.33f); ticker.setPosition(0f, 81.67f)
               handler.post(object : Runnable {
-                override fun run() { if (bulletin) ticker.setImage(blank()) else drawTicker(); animate(); animateBulletin(); handler.postDelayed(this, 50) }
+                override fun run() { if (!bulletin) drawTicker(); animate(); animateBulletin(); drawLive(); handler.postDelayed(this, 50) }
               })
             }
 
@@ -165,6 +176,7 @@ jobs:
               "speed" to "6", "delay" to "5", "hold" to "3", "chroma" to "100",
               "head1" to "বাংলাদেশ স্কাউটস রোভার অঞ্চলের নতুন আপডেট...",
               "head2" to "বিস্তারিত জানতে চোখ রাখুন আমাদের পরবর্তী বুলেটিনে...", "hspeed" to "2.5",
+              "start" to "07:00:00 PM", "logow" to "200", "logoh" to "200",
               "logosize" to "160", "badgesize" to "300")
 
             private fun color() = try { Color.parseColor(get("color")) } catch (e: Exception) { Color.RED }
@@ -199,7 +211,7 @@ jobs:
             private fun drawOverlay() {
               val bmp = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
               val c = Canvas(bmp)
-              if (get("channel").isNotEmpty()) {
+              if (!bulletin && get("channel").isNotEmpty()) {
                 paint.textSize = 30f
                 rect(c, 24f, 24f, 56f + minOf(paint.measureText(get("channel")), 500f), 72f, color())
                 text(c, get("channel"), 40f, 59f, 30f, Color.WHITE, 500f)
@@ -279,7 +291,7 @@ jobs:
 
             private fun drawBadge() {
               val bmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
-              image(Canvas(bmp), "badge", 0f, 0f, 600f, false)
+              if (!bulletin) image(Canvas(bmp), "badge", 0f, 0f, 600f, false)
               badgeLayer.setImage(bmp)
             }
 
@@ -308,7 +320,8 @@ jobs:
                   logoLayer.setImage(f.copy(Bitmap.Config.ARGB_8888, false))
                 }
                 val k = num("logosize") / maxOf(f.width, f.height)
-                place(logoLayer, pos("logoX", 1090f), pos("logoY", 30f), f.width * k, f.height * k)
+                if (bulletin) place(logoLayer, (1920 - num("logow") - 30 + slide3) * 2 / 3, 20f, num("logow") * 2 / 3, num("logoh") * 2 / 3)
+                else place(logoLayer, pos("logoX", 1090f), pos("logoY", 30f), f.width * k, f.height * k)
               }
 
               // badge flips once every 8 seconds
@@ -378,6 +391,8 @@ jobs:
                 "head1" to "বুলেটিন: উপরের শিরোনাম", "head2" to "বুলেটিন: নিচের শিরোনাম",
                 "hspeed" to "বুলেটিন: স্ক্রল গতি", "start" to "শুরুর সময় 07:00:00 PM (খালি = এখনকার সময়)",
                 "date" to "তারিখ dd-mm-yyyy (খালি = আগামী বৃহস্পতিবার)",
+                "logow" to "বুলেটিন: লোগোর প্রস্থ", "logoh" to "বুলেটিন: লোগোর উচ্চতা",
+                "duration" to "বুলেটিন কত সেকেন্ড পরে শেষ হবে (খালি = নিজে বন্ধ করবেন)",
                 "server" to "সার্ভার (খালি রাখলে YouTube)", "key" to "স্ট্রিম কী"
               ).map { (k, h) ->
                 form.addView(TextView(this).apply { text = h })
@@ -404,33 +419,71 @@ jobs:
             private var hx1 = 1920f
             private var hx2 = 1920f
 
-            private fun loadLayers() {
-              layers.forEachIndexed { i, f ->
-                var out = blank()
-                val u = get("layer" + (i + 1))
-                if (bulletin && u.isNotEmpty()) try {
-                  contentResolver.openInputStream(Uri.parse(u))?.use { BitmapFactory.decodeStream(it) }?.let {
-                    val b = Bitmap.createScaledBitmap(it, 1280, 720, true).copy(Bitmap.Config.ARGB_8888, false)
-                    val px = IntArray(1280 * 720)
-                    b.getPixels(px, 0, 1280, 0, 0, 1280, 720)
-                    for (n in px.indices) {
-                      val c = px[n]
-                      val g = Color.green(c)
-                      if (g > 120 && g > Color.red(c) * 1.4f && g > Color.blue(c) * 1.4f) px[n] = 0
-                    }
-                    out = Bitmap.createBitmap(px, 1280, 720, Bitmap.Config.ARGB_8888)
-                  }
-                } catch (e: Exception) { toast("লেয়ার খোলা গেল না") }
-                f.setImage(out)
-                place(f, 0f, 0f, 1280f, 720f)
+            private val cache = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
+            private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+            private val liveLayer = ImageFilterRender()
+            private var onAir = false
+            private var liveState = ""
+            private var clockState = ""
+            private var slide3 = 0f
+
+            private fun prepare(u: String): Bitmap? = cache[u] ?: try {
+              val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+              contentResolver.openInputStream(Uri.parse(u))?.use { BitmapFactory.decodeStream(it, null, o) }
+              var n = 1
+              while (o.outWidth / (n * 2) >= 1280) n *= 2
+              val o2 = BitmapFactory.Options().apply { inSampleSize = n }
+              contentResolver.openInputStream(Uri.parse(u))?.use { BitmapFactory.decodeStream(it, null, o2) }?.let {
+                val b = Bitmap.createScaledBitmap(it, 1280, 720, true).copy(Bitmap.Config.ARGB_8888, false)
+                val px = IntArray(1280 * 720)
+                b.getPixels(px, 0, 1280, 0, 0, 1280, 720)
+                for (i in px.indices) {
+                  val c = px[i]
+                  val g = (c shr 8) and 255
+                  if (g > 120 && g * 5 > ((c shr 16) and 255) * 7 && g * 5 > (c and 255) * 7) px[i] = 0
+                }
+                Bitmap.createBitmap(px, 1280, 720, Bitmap.Config.ARGB_8888).also { r -> cache[u] = r }
               }
-              if (!bulletin) { strip.setImage(blank()); clock.setImage(blank()) }
+            } catch (e: Throwable) { toast("লেয়ার খোলা গেল না"); null }
+
+            private fun loadLayers() {
+              if (!bulletin) { strip.setImage(blank()); clock.setImage(blank()); clockState = "" }
+              val urls = (1..3).map { get("layer" + it) }
+              worker.execute {
+                val ready = urls.map { if (it.isEmpty()) null else prepare(it) }
+                runOnUiThread {
+                  layers.forEachIndexed { i, f ->
+                    val bm = if (bulletin) ready[i] else null
+                    f.setImage(bm?.copy(Bitmap.Config.ARGB_8888, false) ?: blank())
+                    place(f, 0f, 0f, 1280f, 720f)
+                  }
+                }
+              }
+            }
+
+            private fun drawLive() {
+              val blink = (SystemClock.elapsedRealtime() / 600) % 2 == 0L
+              val state = if (onAir) "on" + blink else "off"
+              if (state == liveState) return
+              liveState = state
+              val bmp = Bitmap.createBitmap(150, 48, Bitmap.Config.ARGB_8888)
+              if (onAir) {
+                val c = Canvas(bmp)
+                rect(c, 0f, 0f, 150f, 48f, Color.rgb(210, 0, 0))
+                paint.color = Color.WHITE
+                if (blink) c.drawCircle(28f, 24f, 10f, paint)
+                text(c, "LIVE", 50f, 35f, 32f, Color.WHITE)
+              }
+              liveLayer.setImage(bmp)
+              place(liveLayer, 24f, 84f, 150f, 48f)
             }
 
             private fun toggleBulletin() {
               val now = SystemClock.elapsedRealtime()
               if (!bulletin) {
                 bulletin = true; introAt = now; outroAt = 0L; hx1 = 1920f; hx2 = 1920f
+                ticker.setImage(blank())
+                drawOverlay(); drawBadge()
                 loadLayers()
               } else if (outroAt == 0L) outroAt = now
             }
@@ -454,7 +507,7 @@ jobs:
               val dt = (now - lastAt).coerceAtMost(100L) / 1000f
               lastAt = now
               if (!bulletin) return
-              if (outroAt > 0 && now - outroAt > 1600) { bulletin = false; loadLayers(); return }
+              if (outroAt > 0 && now - outroAt > 1600) { bulletin = false; loadLayers(); drawOverlay(); drawBadge(); return }
               val t = (now - introAt) / 1000f
               val u = if (outroAt > 0) (now - outroAt) / 1000f else 0f
               fun part(v: Float, from: Float, len: Float) = ((v - from) / len).coerceIn(0f, 1f)
@@ -466,34 +519,63 @@ jobs:
               val k = 2f / 3
               listOf(x1, x2, x3).forEachIndexed { i, x -> place(layers[i], x * k, 0f, 1280f, 720f) }
 
-              val h = Bitmap.createBitmap(1920, 140, Bitmap.Config.ARGB_8888)
+              val h = Bitmap.createBitmap(1280, 94, Bitmap.Config.ARGB_8888)
               val c = Canvas(h)
+              c.scale(2f / 3, 2f / 3)
+              fun base(mid: Float) = mid - (paint.fontMetrics.ascent + paint.fontMetrics.descent) / 2
+              val top = 626f * 1.5f
               paint.typeface = Typeface.create(kalpurush, Typeface.BOLD)
               paint.textSize = 50f; paint.color = Color.BLACK
-              c.drawText(get("head1"), hx1, 62f, paint)
               val w1 = paint.measureText(get("head1"))
+              val v = num("hspeed") * 60 * dt
+              val show = t >= .6f && u <= .5f
+              if (show) c.drawText(get("head1"), hx1, base(985f - top), paint)
               paint.typeface = kalpurush
               paint.textSize = 40f; paint.color = Color.WHITE
-              c.drawText(get("head2"), hx2, 128f, paint)
               val w2 = paint.measureText(get("head2"))
-              paint.typeface = null
-              val v = num("hspeed") * 60 * dt
+              if (show) c.drawText(get("head2"), hx2, base(1055f - top), paint)
               if (t > .6f) { hx1 -= v; hx2 -= v * .9f }
               if (hx1 < -w1 - 50) hx1 = 1970f
               if (hx2 < -w2 - 50) hx2 = 1970f
-              strip.setImage(Bitmap.createScaledBitmap(h, 1280, 94, true))
+              strip.setImage(h)
               place(strip, x1 * k, 626f, 1280f, 94f)
+              slide3 = x3
 
-              val cyc = (now - introAt) % 30000
+              // timer 20 s, date 10 s, same transition as the web page
+              val el = now - introAt
+              val cyc = el % 30000
               val date = cyc >= 20000
-              val a = if (now - introAt < 500) 1f else ((if (date) cyc - 20000 else cyc) / 500f).coerceAtMost(1f)
-              val b = Bitmap.createBitmap(300, 70, Bitmap.Config.ARGB_8888)
-              paint.textSize = 35f; paint.color = Color.WHITE; paint.textAlign = Paint.Align.CENTER
-              paint.alpha = (255 * a).toInt()
-              Canvas(b).drawText(if (date) dateText() else timeText(now), 150f + 100 * (1 - a), 47f, paint)
-              paint.textAlign = Paint.Align.LEFT; paint.alpha = 255
-              clock.setImage(b)
-              place(clock, (1647 + x3) * k, 948 * k, 200f, 70 * k)
+              val since = if (date) cyc - 20000 else cyc
+              val pr = if (el < 1000) 1f else (since / 500f).coerceAtMost(1f)
+              val ease = if (pr < .5f) 2 * pr * pr else -1 + (4 - 2 * pr) * pr
+              var alpha = 1f
+              var dx = 0f
+              if (pr < 1f) {
+                val dir = if (date) 1f else -1f
+                if (pr < .5f) { alpha = 1 - ease * 2; dx = dir * 400 * ease }
+                else { alpha = (ease - .5f) * 2; dx = -dir * 200 * (1 - (ease - .5f) * 2) }
+              }
+              val label = if (date) dateText() else timeText(now)
+              place(clock, (1447 + x3) * k, 948 * k, 700 * k, 70 * k)
+              val state = label + alpha + dx
+              if (state != clockState) {
+                clockState = state
+                val bmp = Bitmap.createBitmap(700, 70, Bitmap.Config.ARGB_8888)
+                paint.typeface = Typeface.create(kalpurush, Typeface.BOLD)
+                paint.textSize = if (date) 38f else 35f
+                paint.color = Color.WHITE
+                paint.alpha = (255 * alpha.coerceIn(0f, 1f)).toInt()
+                paint.textAlign = Paint.Align.CENTER
+                paint.setShadowLayer(10f, 2f, 2f, Color.argb(204, 0, 0, 0))
+                Canvas(bmp).drawText(label, 350f + dx, base(35f), paint)
+                paint.clearShadowLayer()
+                paint.textAlign = Paint.Align.LEFT
+                paint.alpha = 255
+                clock.setImage(bmp)
+              }
+              paint.typeface = null
+              val len = get("duration").toFloatOrNull() ?: 0f
+              if (len > 3 && outroAt == 0L && t >= len - 1.5f) outroAt = now
             }
 
             private fun online() {
@@ -517,6 +599,7 @@ jobs:
                     if (!v.contains("youtu")) save("logo", v, if (video) ".mp4" else ".png")
                   }
                   e.apply()
+                  cache.clear()
                   runOnUiThread { if (stream != null) { loadLayers(); loadLogo() }; toast("আনা হয়েছে") }
                 } catch (e: Exception) { toast("আনা গেল না: " + e.message) }
               }.start()
@@ -575,12 +658,13 @@ jobs:
               val uri = data?.data ?: return
               contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
               prefs.edit().putString(if (req > 10) "layer" + (req - 10) else if (req == 3) "badge" else "logo", uri.toString()).apply()
+              cache.clear()
               if (stream != null) refresh()
             }
 
             private fun toggle() {
               val s = stream ?: return
-              if (s.isStreaming) { s.stopStream(); live.text = "GO LIVE"; return }
+              if (s.isStreaming) { onAir = false; s.stopStream(); live.text = "GO LIVE"; return }
               val key = get("key")
               if (key.isEmpty()) { toast("সেটিংসে স্ট্রিম কী দিন"); return }
               val server = get("server", "rtmp://a.rtmp.youtube.com/live2")
@@ -592,12 +676,14 @@ jobs:
 
             override fun onConnectionStarted(url: String) {}
             override fun onConnectionSuccess() {
+              onAir = true
               runOnUiThread { plateAt = SystemClock.elapsedRealtime() + (num("delay") * 1000).toLong() }; toast("লাইভ সংযোগ হয়েছে") }
             override fun onConnectionFailed(reason: String) {
+              onAir = false
               toast("সংযোগ হয়নি: $reason")
               runOnUiThread { stream?.stopStream(); live.text = "GO LIVE" }
             }
-            override fun onDisconnect() { toast("লাইভ বন্ধ") }
+            override fun onDisconnect() { onAir = false; toast("লাইভ বন্ধ") }
             override fun onAuthError() { toast("স্ট্রিম কী ভুল") }
             override fun onAuthSuccess() {}
 
