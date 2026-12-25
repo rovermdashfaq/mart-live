@@ -93,6 +93,7 @@ jobs:
               button("সেটিংস") { settings() }
               button("লোগো") { pick(2) }
               button("ব্যাজ") { pick(3) }
+              button("নেমপ্লেট") { plateAt = SystemClock.elapsedRealtime() }
               button("ক্যামেরা") { (stream?.videoSource as? Camera2Source)?.switchCamera() }
               var muted = false
               button("মাইক") {
@@ -127,13 +128,17 @@ jobs:
               stream = s
               preview()
               s.getGlInterface().addFilter(overlay)
+              s.getGlInterface().addFilter(badgeLayer)
+              s.getGlInterface().addFilter(logoLayer)
+              s.getGlInterface().addFilter(plate)
               s.getGlInterface().addFilter(ticker)
               drawOverlay()
               overlay.setScale(100f, 100f); overlay.setPosition(0f, 0f)
+              drawBadge(); drawPlate(); loadLogo()
               drawTicker()
               ticker.setScale(100f, 18.33f); ticker.setPosition(0f, 81.67f)
               handler.post(object : Runnable {
-                override fun run() { if (dirty) { dirty = false; drawOverlay() }; drawTicker(); handler.postDelayed(this, 66) }
+                override fun run() { drawTicker(); animate(); handler.postDelayed(this, 50) }
               })
             }
 
@@ -146,7 +151,8 @@ jobs:
               "channel" to "MART Live", "name" to "আপনার নাম", "title" to "পদবি",
               "label" to "শিরোনাম", "ticker" to "প্রথম খবর এখানে লিখুন", "program" to "MART বুলেটিন",
               "ticker2" to "বিস্তারিত জানতে চোখ রাখুন আমাদের পেজে", "color" to "#E0303C",
-              "speed" to "6", "logosize" to "160", "badgesize" to "300")
+              "speed" to "6", "delay" to "5", "hold" to "3", "chroma" to "100",
+              "logosize" to "160", "badgesize" to "300")
 
             private fun color() = try { Color.parseColor(get("color")) } catch (e: Exception) { Color.RED }
             private fun num(k: String) = (get(k).toFloatOrNull() ?: def[k]!!.toFloat()).coerceIn(1f, 600f)
@@ -185,20 +191,134 @@ jobs:
                 rect(c, 24f, 24f, 56f + minOf(paint.measureText(get("channel")), 500f), 72f, color())
                 text(c, get("channel"), 40f, 59f, 30f, Color.WHITE, 500f)
               }
-              image(c, "logo", pos("logoX", 1090f), pos("logoY", 30f), num("logosize"), true)
-              image(c, "badge", pos("badgeX", 900f), pos("badgeY", 160f), num("badgesize"), false)
-              val l = pos("nameX", 36f)
-              val t = pos("nameY", 480f)
+              overlay.setImage(bmp)
+            }
+
+            private val logoLayer = ImageFilterRender()
+            private val badgeLayer = ImageFilterRender()
+            private val plate = ImageFilterRender()
+            private var frames = listOf<Bitmap>()
+            private var shownFrame: Bitmap? = null
+            private var gen = 0
+            private var plateAt = -1L
+
+            private fun blank() = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+
+            private fun place(f: ImageFilterRender, l: Float, t: Float, w: Float, h: Float) {
+              f.setScale(w * 100 / 1280, h * 100 / 720)
+              f.setPosition(l * 100 / 1280, t * 100 / 720)
+            }
+
+            private fun keyOut(b: Bitmap, key: Int, tol: Int): Bitmap {
+              val px = IntArray(b.width * b.height)
+              b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+              for (i in px.indices) {
+                val c = px[i]
+                val d = Math.abs(Color.red(c) - Color.red(key)) + Math.abs(Color.green(c) - Color.green(key)) +
+                  Math.abs(Color.blue(c) - Color.blue(key))
+                if (d < tol) px[i] = 0
+              }
+              return Bitmap.createBitmap(px, b.width, b.height, Bitmap.Config.ARGB_8888)
+            }
+
+            private fun loadLogo() {
+              val my = ++gen
+              frames = listOf()
+              shownFrame = null
+              logoLayer.setImage(blank())
+              if (get("logo").isEmpty()) return
+              val uri = Uri.parse(get("logo"))
+              val size = num("logosize").coerceAtMost(320f)
+              val tol = num("chroma").toInt()
+              val video = contentResolver.getType(uri)?.startsWith("video") == true
+              fun fit(b: Bitmap): Bitmap {
+                val f = size / maxOf(b.width, b.height)
+                return Bitmap.createScaledBitmap(b, maxOf(1, (b.width * f).toInt()), maxOf(1, (b.height * f).toInt()), true)
+                  .copy(Bitmap.Config.ARGB_8888, false)
+              }
+              if (video) toast("ভিডিও লোগো তৈরি হচ্ছে…")
+              Thread {
+                val out = mutableListOf<Bitmap>()
+                try {
+                  if (video) {
+                    val r = android.media.MediaMetadataRetriever()
+                    r.setDataSource(this, uri)
+                    val ms = (r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L)
+                      .coerceAtMost(6000L)
+                    var key: Int? = null
+                    var t = 0L
+                    while (t < ms && my == gen) {
+                      r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST)?.let {
+                        val small = fit(it)
+                        val k = key ?: small.getPixel(1, 1).also { c -> key = c }
+                        out.add(keyOut(small, k, tol))
+                      }
+                      t += 83
+                    }
+                    r.release()
+                  } else {
+                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }?.let { out.add(fit(it)) }
+                  }
+                } catch (e: Exception) { toast("লোগো খোলা গেল না") }
+                runOnUiThread { if (my == gen) { frames = out; if (video) toast("লোগো প্রস্তুত") } }
+              }.start()
+            }
+
+            private fun drawBadge() {
+              val bmp = Bitmap.createBitmap(600, 600, Bitmap.Config.ARGB_8888)
+              image(Canvas(bmp), "badge", 0f, 0f, 600f, false)
+              badgeLayer.setImage(bmp)
+            }
+
+            private fun drawPlate() {
+              val bmp = Bitmap.createBitmap(512, 92, Bitmap.Config.ARGB_8888)
+              val c = Canvas(bmp)
               if (get("name").isNotEmpty()) {
-                rect(c, l, t, l + 410, t + 50, Color.WHITE)
-                rect(c, l, t, l + 10, t + 50, color())
-                text(c, get("name"), l + 30, t + 37, 32f, Color.BLACK, 370f)
+                rect(c, 0f, 0f, 410f, 50f, Color.WHITE)
+                rect(c, 0f, 0f, 10f, 50f, color())
+                text(c, get("name"), 30f, 37f, 32f, Color.BLACK, 370f)
               }
               if (get("title").isNotEmpty()) {
-                rect(c, l, t + 50, l + 510, t + 92, (color() and 0x00FFFFFF) or (0xDD shl 24))
-                text(c, get("title"), l + 30, t + 80, 26f, Color.WHITE, 460f)
+                rect(c, 0f, 50f, 510f, 92f, (color() and 0x00FFFFFF) or (0xDD shl 24))
+                text(c, get("title"), 30f, 80f, 26f, Color.WHITE, 460f)
               }
-              overlay.setImage(bmp)
+              plate.setImage(bmp)
+            }
+
+            private fun animate() {
+              val now = SystemClock.elapsedRealtime()
+
+              if (frames.isNotEmpty()) {
+                val f = frames[((now / 83) % frames.size).toInt()]
+                if (f !== shownFrame) {
+                  shownFrame = f
+                  logoLayer.setImage(f.copy(Bitmap.Config.ARGB_8888, false))
+                }
+                val k = num("logosize") / maxOf(f.width, f.height)
+                place(logoLayer, pos("logoX", 1090f), pos("logoY", 30f), f.width * k, f.height * k)
+              }
+
+              // badge flips once every 8 seconds
+              val size = num("badgesize")
+              val m = now % 8000
+              val w = if (m < 1000) maxOf(0.02f, Math.abs(Math.cos(m / 1000.0 * 2 * Math.PI)).toFloat()) else 1f
+              place(badgeLayer, pos("badgeX", 900f) + size * (1 - w) / 2, pos("badgeY", 160f), size * w, size)
+
+              // name plate: slide in, hold, slide out
+              val slide = 700f
+              val hold = num("hold") * 1000
+              val t = if (plateAt < 0) -1f else (now - plateAt).toFloat()
+              var shown = when {
+                t < 0 -> 0f
+                t < slide -> t / slide
+                t < slide + hold -> 1f
+                t < 2 * slide + hold -> 1 - (t - slide - hold) / slide
+                else -> 0f
+              }
+              shown = shown * shown * (3 - 2 * shown)
+              if (drag == "name" && dirty) shown = 1f
+              val x0 = pos("nameX", 36f)
+              place(plate, -520f + (x0 + 520f) * shown, pos("nameY", 480f), 512f, 92f)
             }
 
             private fun scroll(c: Canvas, t: String, x: Float, left: Float, right: Float, y: Float, size: Float, col: Int): Float {
@@ -238,6 +358,8 @@ jobs:
                 "label" to "শিরোনামের লেবেল", "ticker" to "প্রধান স্ক্রলিং খবর", "program" to "অনুষ্ঠানের নাম",
                 "ticker2" to "নিচের স্ক্রলিং লেখা", "color" to "রং (যেমন #E0303C)", "speed" to "স্ক্রলের গতি",
                 "logosize" to "লোগোর সাইজ", "badgesize" to "গোল ব্যাজের সাইজ",
+                "delay" to "কত সেকেন্ড পরে নেমপ্লেট আসবে", "hold" to "নেমপ্লেট কত সেকেন্ড থাকবে",
+                "chroma" to "ক্রোমা কি মাত্রা (৩০-৩০০, ইংরেজি সংখ্যা)",
                 "server" to "সার্ভার (খালি রাখলে YouTube)", "key" to "স্ট্রিম কী"
               ).map { (k, h) ->
                 form.addView(TextView(this).apply { text = h })
@@ -250,12 +372,15 @@ jobs:
                   e.apply()
                   x = 1280f
                   x2 = 1080f
-                  if (stream != null) drawOverlay()
+                  if (stream != null) refresh()
                 }.show()
             }
 
+            private fun refresh() { drawOverlay(); drawBadge(); drawPlate(); loadLogo() }
+
             private fun pick(code: Int) = startActivityForResult(
-              Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), code)
+              Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES,
+                if (code == 2) arrayOf("image/*", "video/*") else arrayOf("image/*")).addCategory(Intent.CATEGORY_OPENABLE), code)
 
             private var drag = ""
             private var dirty = false
@@ -271,6 +396,8 @@ jobs:
               } else if (e.action == MotionEvent.ACTION_MOVE) {
                 prefs.edit().putFloat(drag + "X", px - 80).putFloat(drag + "Y", py - 60).apply()
                 dirty = true
+              } else {
+                dirty = false
               }
             }
 
@@ -278,7 +405,7 @@ jobs:
               val uri = data?.data ?: return
               contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
               prefs.edit().putString(if (req == 3) "badge" else "logo", uri.toString()).apply()
-              if (stream != null) drawOverlay()
+              if (stream != null) refresh()
             }
 
             private fun toggle() {
@@ -294,7 +421,8 @@ jobs:
             private fun toast(m: String) = runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_LONG).show() }
 
             override fun onConnectionStarted(url: String) {}
-            override fun onConnectionSuccess() { toast("লাইভ সংযোগ হয়েছে") }
+            override fun onConnectionSuccess() {
+              runOnUiThread { plateAt = SystemClock.elapsedRealtime() + (num("delay") * 1000).toLong() }; toast("লাইভ সংযোগ হয়েছে") }
             override fun onConnectionFailed(reason: String) {
               toast("সংযোগ হয়নি: $reason")
               runOnUiThread { stream?.stopStream(); live.text = "GO LIVE" }
