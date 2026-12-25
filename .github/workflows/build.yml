@@ -74,25 +74,25 @@ jobs:
             private val handler = Handler(Looper.getMainLooper())
             private val prefs by lazy { getSharedPreferences("mart", MODE_PRIVATE) }
             private var x = 1280f
+            private var x2 = 1080f
             private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
-            private fun get(k: String, d: String = "") = prefs.getString(k, d) ?: d
+            private fun get(k: String, d: String = "") = prefs.getString(k, def[k] ?: d) ?: d
 
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
               window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
               surface = SurfaceView(this)
               surface.holder.addCallback(this)
+              surface.setOnTouchListener { _, e -> if (stream != null) touch(e); true }
               val side = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
               fun button(t: String, f: () -> Unit) = Button(this).apply {
                 text = t; setOnClickListener { f() }; side.addView(this)
               }
               live = button("GO LIVE") { toggle() }
               button("সেটিংস") { settings() }
-              button("লোগো") {
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
-                  .addCategory(Intent.CATEGORY_OPENABLE), 2)
-              }
+              button("লোগো") { pick(2) }
+              button("ব্যাজ") { pick(3) }
               button("ক্যামেরা") { (stream?.videoSource as? Camera2Source)?.switchCamera() }
               var muted = false
               button("মাইক") {
@@ -131,9 +131,9 @@ jobs:
               drawOverlay()
               overlay.setScale(100f, 100f); overlay.setPosition(0f, 0f)
               drawTicker()
-              ticker.setScale(100f, 9f); ticker.setPosition(0f, 91f)
+              ticker.setScale(100f, 18.33f); ticker.setPosition(0f, 81.67f)
               handler.post(object : Runnable {
-                override fun run() { drawTicker(); handler.postDelayed(this, 66) }
+                override fun run() { if (dirty) { dirty = false; drawOverlay() }; drawTicker(); handler.postDelayed(this, 66) }
               })
             }
 
@@ -142,78 +142,142 @@ jobs:
               if (surface.holder.surface.isValid && !s.isOnPreview) s.startPreview(surface)
             }
 
-            private fun box(c: Canvas, t: String, left: Float, top: Float, size: Float, bg: Int) {
-              if (t.isBlank()) return
-              paint.textSize = size
-              paint.color = bg
-              c.drawRect(left, top, left + paint.measureText(t) + 32, top + size * 1.6f, paint)
-              paint.color = Color.WHITE
-              c.drawText(t, left + 16, top + size * 1.15f, paint)
+            private val def = mapOf(
+              "channel" to "MART Live", "name" to "আপনার নাম", "title" to "পদবি",
+              "label" to "শিরোনাম", "ticker" to "প্রথম খবর এখানে লিখুন", "program" to "MART বুলেটিন",
+              "ticker2" to "বিস্তারিত জানতে চোখ রাখুন আমাদের পেজে", "color" to "#E0303C",
+              "speed" to "6", "logosize" to "160", "badgesize" to "300")
+
+            private fun color() = try { Color.parseColor(get("color")) } catch (e: Exception) { Color.RED }
+            private fun num(k: String) = (get(k).toFloatOrNull() ?: def[k]!!.toFloat()).coerceIn(1f, 600f)
+            private fun pos(k: String, d: Float) = prefs.getFloat(k, d)
+
+            private fun rect(c: Canvas, l: Float, t: Float, r: Float, b: Float, col: Int) {
+              paint.color = col
+              c.drawRoundRect(RectF(l, t, r, b), 6f, 6f, paint)
             }
 
-            private fun color() = when (get("color", "লাল")) {
-              "নীল" -> Color.rgb(13, 60, 140)
-              "সবুজ" -> Color.rgb(0, 110, 70)
-              "কালো" -> Color.BLACK
-              else -> Color.rgb(190, 0, 20)
+            private fun text(c: Canvas, t: String, l: Float, y: Float, size: Float, col: Int, max: Float = 1200f) {
+              paint.textSize = size
+              val w = paint.measureText(t)
+              if (w > max) paint.textSize = size * max / w
+              paint.color = col
+              c.drawText(t, l, y, paint)
+            }
+
+            private fun image(c: Canvas, k: String, l: Float, t: Float, size: Float, frame: Boolean) {
+              if (get(k).isEmpty()) return
+              try {
+                val bm = contentResolver.openInputStream(Uri.parse(get(k)))?.use { BitmapFactory.decodeStream(it) } ?: return
+                val f = size / maxOf(bm.width, bm.height)
+                val r = RectF(l, t, l + bm.width * f, t + bm.height * f)
+                if (frame) rect(c, r.left - 6, r.top - 6, r.right + 6, r.bottom + 6, Color.WHITE)
+                paint.color = Color.BLACK
+                c.drawBitmap(bm, null, r, paint)
+              } catch (e: Exception) { }
             }
 
             private fun drawOverlay() {
               val bmp = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
               val c = Canvas(bmp)
-              box(c, get("channel", "MART Live"), 32f, 28f, 36f, color())
-              box(c, get("headline"), 32f, 576f, 40f, color())
-              try {
-                val logo = contentResolver.openInputStream(Uri.parse(get("logo")))?.use {
-                  BitmapFactory.decodeStream(it)
-                }
-                if (logo != null) {
-                  val k = minOf(180f / logo.width, 120f / logo.height)
-                  c.drawBitmap(logo, null, RectF(1248 - logo.width * k, 28f, 1248f, 28 + logo.height * k), paint)
-                }
-              } catch (e: Exception) { }
+              if (get("channel").isNotEmpty()) {
+                paint.textSize = 30f
+                rect(c, 24f, 24f, 56f + minOf(paint.measureText(get("channel")), 500f), 72f, color())
+                text(c, get("channel"), 40f, 59f, 30f, Color.WHITE, 500f)
+              }
+              image(c, "logo", pos("logoX", 1090f), pos("logoY", 30f), num("logosize"), true)
+              image(c, "badge", pos("badgeX", 900f), pos("badgeY", 160f), num("badgesize"), false)
+              val l = pos("nameX", 36f)
+              val t = pos("nameY", 480f)
+              if (get("name").isNotEmpty()) {
+                rect(c, l, t, l + 410, t + 50, Color.WHITE)
+                rect(c, l, t, l + 10, t + 50, color())
+                text(c, get("name"), l + 30, t + 37, 32f, Color.BLACK, 370f)
+              }
+              if (get("title").isNotEmpty()) {
+                rect(c, l, t + 50, l + 510, t + 92, (color() and 0x00FFFFFF) or (0xDD shl 24))
+                text(c, get("title"), l + 30, t + 80, 26f, Color.WHITE, 460f)
+              }
               overlay.setImage(bmp)
             }
 
+            private fun scroll(c: Canvas, t: String, x: Float, left: Float, right: Float, y: Float, size: Float, col: Int): Float {
+              paint.textSize = size
+              val w = paint.measureText(t)
+              c.save()
+              c.clipRect(left, y - 45, right, y + 20)
+              paint.color = col
+              c.drawText(t, x, y, paint)
+              c.restore()
+              val n = x - num("speed")
+              return if (n < left - w) right else n
+            }
+
             private fun drawTicker() {
-              val bmp = Bitmap.createBitmap(1280, 64, Bitmap.Config.ARGB_8888)
+              val bmp = Bitmap.createBitmap(1280, 132, Bitmap.Config.ARGB_8888)
               val c = Canvas(bmp)
-              c.drawColor(color())
-              val t = get("ticker", "MART Live-এ আপনাকে স্বাগতম")
-              paint.textSize = 36f
-              paint.color = Color.WHITE
-              c.drawText(t, x, 45f, paint)
-              x -= 8
-              if (x < -paint.measureText(t)) x = 1280f
+              val now = java.util.Date()
+              rect(c, 0f, 0f, 1280f, 72f, Color.WHITE)
+              rect(c, 0f, 72f, 1280f, 132f, Color.BLACK)
+              x = scroll(c, get("ticker"), x, 170f, 1280f, 50f, 36f, Color.BLACK)
+              x2 = scroll(c, get("ticker2"), x2, 210f, 1080f, 113f, 30f, Color.WHITE)
+              rect(c, 0f, 0f, 170f, 72f, color())
+              text(c, get("label"), 16f, 49f, 36f, Color.WHITE, 140f)
+              rect(c, 0f, 72f, 210f, 132f, color())
+              text(c, get("program"), 14f, 113f, 30f, Color.WHITE, 180f)
+              rect(c, 1070f, 8f, 1274f, 66f, Color.BLACK)
+              text(c, java.text.SimpleDateFormat("hh:mm:ss a", java.util.Locale.US).format(now), 1084f, 48f, 28f, Color.WHITE, 180f)
+              text(c, java.text.SimpleDateFormat("EEEE", java.util.Locale("bn", "BD")).format(now), 1100f, 113f, 30f, Color.WHITE, 170f)
               ticker.setImage(bmp)
             }
 
             private fun settings() {
               val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
               val fields = listOf(
-                "channel" to "চ্যানেলের নাম", "headline" to "হেডলাইন", "ticker" to "স্ক্রলিং খবর",
-                "color" to "রং: লাল / নীল / সবুজ / কালো",
+                "channel" to "চ্যানেলের নাম", "name" to "উপস্থাপকের নাম", "title" to "পদবি",
+                "label" to "শিরোনামের লেবেল", "ticker" to "প্রধান স্ক্রলিং খবর", "program" to "অনুষ্ঠানের নাম",
+                "ticker2" to "নিচের স্ক্রলিং লেখা", "color" to "রং (যেমন #E0303C)", "speed" to "স্ক্রলের গতি",
+                "logosize" to "লোগোর সাইজ", "badgesize" to "গোল ব্যাজের সাইজ",
                 "server" to "সার্ভার (খালি রাখলে YouTube)", "key" to "স্ট্রিম কী"
               ).map { (k, h) ->
-                k to EditText(this).also { it.hint = h; it.setText(get(k)); it.setSingleLine(); form.addView(it) }
+                form.addView(TextView(this).apply { text = h })
+                k to EditText(this).also { it.setText(get(k)); it.setSingleLine(); form.addView(it) }
               }
               AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(form) })
                 .setPositiveButton("সেভ") { _, _ ->
                   val e = prefs.edit()
-                  fields.forEach { (k, v) ->
-                    val s = v.text.toString().trim()
-                    if (s.isEmpty()) e.remove(k) else e.putString(k, s)
-                  }
+                  fields.forEach { (k, v) -> e.putString(k, v.text.toString().trim()) }
                   e.apply()
                   x = 1280f
+                  x2 = 1080f
                   if (stream != null) drawOverlay()
                 }.show()
+            }
+
+            private fun pick(code: Int) = startActivityForResult(
+              Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE), code)
+
+            private var drag = ""
+            private var dirty = false
+            private fun touch(e: MotionEvent) {
+              val px = e.x * 1280 / surface.width
+              val py = e.y * 720 / surface.height
+              if (e.action == MotionEvent.ACTION_DOWN) {
+                val items = mapOf(
+                  "logo" to PointF(pos("logoX", 1090f), pos("logoY", 30f)),
+                  "badge" to PointF(pos("badgeX", 900f), pos("badgeY", 160f)),
+                  "name" to PointF(pos("nameX", 36f), pos("nameY", 480f)))
+                drag = items.minByOrNull { Math.hypot((it.value.x + 80 - px).toDouble(), (it.value.y + 60 - py).toDouble()) }!!.key
+              } else if (e.action == MotionEvent.ACTION_MOVE) {
+                prefs.edit().putFloat(drag + "X", px - 80).putFloat(drag + "Y", py - 60).apply()
+                dirty = true
+              }
             }
 
             override fun onActivityResult(req: Int, res: Int, data: Intent?) {
               val uri = data?.data ?: return
               contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-              prefs.edit().putString("logo", uri.toString()).apply()
+              prefs.edit().putString(if (req == 3) "badge" else "logo", uri.toString()).apply()
               if (stream != null) drawOverlay()
             }
 
