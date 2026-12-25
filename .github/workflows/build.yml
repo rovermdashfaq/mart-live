@@ -1,0 +1,268 @@
+name: Build MART Live
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/mart/live
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); maven("https://jitpack.io") } }
+          include(":app")
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx3g" >> gradle.properties
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+            id("com.android.application") version "8.13.0" apply false
+            id("org.jetbrains.kotlin.android") version "2.2.20" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+            namespace = "com.mart.live"
+            compileSdk = 36
+            defaultConfig { applicationId = "com.mart.live"; minSdk = 24; targetSdk = 35; versionCode = 1; versionName = "1.0" }
+            compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+          }
+          kotlin { jvmToolchain(17) }
+          dependencies { implementation("com.github.pedroSG94.RootEncoder:library:2.8.2") }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <application android:label="MART Live" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="landscape"
+                android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/mart/live/MainActivity.kt <<'EOF'
+          package com.mart.live
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.graphics.*
+          import android.net.Uri
+          import android.os.*
+          import android.view.*
+          import android.widget.*
+          import com.pedro.common.ConnectChecker
+          import com.pedro.encoder.input.gl.render.filters.`object`.ImageFilterRender
+          import com.pedro.encoder.input.sources.audio.MicrophoneSource
+          import com.pedro.encoder.input.sources.video.Camera2Source
+          import com.pedro.library.generic.GenericStream
+
+          class MainActivity : Activity(), ConnectChecker, SurfaceHolder.Callback {
+            private var stream: GenericStream? = null
+            private lateinit var surface: SurfaceView
+            private lateinit var live: Button
+            private val overlay = ImageFilterRender()
+            private val ticker = ImageFilterRender()
+            private val handler = Handler(Looper.getMainLooper())
+            private val prefs by lazy { getSharedPreferences("mart", MODE_PRIVATE) }
+            private var x = 1280f
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+            private fun get(k: String, d: String = "") = prefs.getString(k, d) ?: d
+
+            override fun onCreate(b: Bundle?) {
+              super.onCreate(b)
+              window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+              surface = SurfaceView(this)
+              surface.holder.addCallback(this)
+              val side = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+              fun button(t: String, f: () -> Unit) = Button(this).apply {
+                text = t; setOnClickListener { f() }; side.addView(this)
+              }
+              live = button("GO LIVE") { toggle() }
+              button("সেটিংস") { settings() }
+              button("লোগো") {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                  .addCategory(Intent.CATEGORY_OPENABLE), 2)
+              }
+              button("ক্যামেরা") { (stream?.videoSource as? Camera2Source)?.switchCamera() }
+              var muted = false
+              button("মাইক") {
+                (stream?.audioSource as? MicrophoneSource)?.let {
+                  muted = !muted
+                  if (muted) it.mute() else it.unMute()
+                  toast(if (muted) "মাইক বন্ধ" else "মাইক চালু")
+                }
+              }
+              val row = LinearLayout(this)
+              val box = FrameLayout(this)
+              box.addView(surface, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+              box.addOnLayoutChangeListener { _, l, t, r, bt, _, _, _, _ ->
+                val w = minOf(r - l, (bt - t) * 16 / 9)
+                val p = surface.layoutParams
+                if (w > 0 && p.width != w) box.post {
+                  surface.layoutParams = FrameLayout.LayoutParams(w, w * 9 / 16, Gravity.CENTER)
+                }
+              }
+              row.addView(box, LinearLayout.LayoutParams(0, -1, 1f))
+              row.addView(ScrollView(this).apply { addView(side) })
+              setContentView(row)
+              requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 1)
+            }
+
+            override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) {
+              if (r.isEmpty() || r.any { it != 0 }) { toast("ক্যামেরা ও মাইকের অনুমতি দিন"); return }
+              val s = GenericStream(this, this)
+              if (!s.prepareVideo(1280, 720, 2_500_000) || !s.prepareAudio(44100, true, 128_000)) {
+                toast("এই ফোনে ভিডিও চালু করা গেল না"); return
+              }
+              stream = s
+              preview()
+              s.getGlInterface().addFilter(overlay)
+              s.getGlInterface().addFilter(ticker)
+              drawOverlay()
+              overlay.setScale(100f, 100f); overlay.setPosition(0f, 0f)
+              drawTicker()
+              ticker.setScale(100f, 9f); ticker.setPosition(0f, 91f)
+              handler.post(object : Runnable {
+                override fun run() { drawTicker(); handler.postDelayed(this, 66) }
+              })
+            }
+
+            private fun preview() {
+              val s = stream ?: return
+              if (surface.holder.surface.isValid && !s.isOnPreview) s.startPreview(surface)
+            }
+
+            private fun box(c: Canvas, t: String, left: Float, top: Float, size: Float, bg: Int) {
+              if (t.isBlank()) return
+              paint.textSize = size
+              paint.color = bg
+              c.drawRect(left, top, left + paint.measureText(t) + 32, top + size * 1.6f, paint)
+              paint.color = Color.WHITE
+              c.drawText(t, left + 16, top + size * 1.15f, paint)
+            }
+
+            private fun color() = when (get("color", "লাল")) {
+              "নীল" -> Color.rgb(13, 60, 140)
+              "সবুজ" -> Color.rgb(0, 110, 70)
+              "কালো" -> Color.BLACK
+              else -> Color.rgb(190, 0, 20)
+            }
+
+            private fun drawOverlay() {
+              val bmp = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+              val c = Canvas(bmp)
+              box(c, get("channel", "MART Live"), 32f, 28f, 36f, color())
+              box(c, get("headline"), 32f, 576f, 40f, color())
+              try {
+                val logo = contentResolver.openInputStream(Uri.parse(get("logo")))?.use {
+                  BitmapFactory.decodeStream(it)
+                }
+                if (logo != null) {
+                  val k = minOf(180f / logo.width, 120f / logo.height)
+                  c.drawBitmap(logo, null, RectF(1248 - logo.width * k, 28f, 1248f, 28 + logo.height * k), paint)
+                }
+              } catch (e: Exception) { }
+              overlay.setImage(bmp)
+            }
+
+            private fun drawTicker() {
+              val bmp = Bitmap.createBitmap(1280, 64, Bitmap.Config.ARGB_8888)
+              val c = Canvas(bmp)
+              c.drawColor(color())
+              val t = get("ticker", "MART Live-এ আপনাকে স্বাগতম")
+              paint.textSize = 36f
+              paint.color = Color.WHITE
+              c.drawText(t, x, 45f, paint)
+              x -= 8
+              if (x < -paint.measureText(t)) x = 1280f
+              ticker.setImage(bmp)
+            }
+
+            private fun settings() {
+              val form = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+              val fields = listOf(
+                "channel" to "চ্যানেলের নাম", "headline" to "হেডলাইন", "ticker" to "স্ক্রলিং খবর",
+                "color" to "রং: লাল / নীল / সবুজ / কালো",
+                "server" to "সার্ভার (খালি রাখলে YouTube)", "key" to "স্ট্রিম কী"
+              ).map { (k, h) ->
+                k to EditText(this).also { it.hint = h; it.setText(get(k)); it.setSingleLine(); form.addView(it) }
+              }
+              AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(form) })
+                .setPositiveButton("সেভ") { _, _ ->
+                  val e = prefs.edit()
+                  fields.forEach { (k, v) ->
+                    val s = v.text.toString().trim()
+                    if (s.isEmpty()) e.remove(k) else e.putString(k, s)
+                  }
+                  e.apply()
+                  x = 1280f
+                  if (stream != null) drawOverlay()
+                }.show()
+            }
+
+            override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+              val uri = data?.data ?: return
+              contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+              prefs.edit().putString("logo", uri.toString()).apply()
+              if (stream != null) drawOverlay()
+            }
+
+            private fun toggle() {
+              val s = stream ?: return
+              if (s.isStreaming) { s.stopStream(); live.text = "GO LIVE"; return }
+              val key = get("key")
+              if (key.isEmpty()) { toast("সেটিংসে স্ট্রিম কী দিন"); return }
+              val server = get("server", "rtmp://a.rtmp.youtube.com/live2")
+              s.startStream(server.trimEnd('/') + "/" + key)
+              live.text = "STOP"
+            }
+
+            private fun toast(m: String) = runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_LONG).show() }
+
+            override fun onConnectionStarted(url: String) {}
+            override fun onConnectionSuccess() { toast("লাইভ সংযোগ হয়েছে") }
+            override fun onConnectionFailed(reason: String) {
+              toast("সংযোগ হয়নি: $reason")
+              runOnUiThread { stream?.stopStream(); live.text = "GO LIVE" }
+            }
+            override fun onDisconnect() { toast("লাইভ বন্ধ") }
+            override fun onAuthError() { toast("স্ট্রিম কী ভুল") }
+            override fun onAuthSuccess() {}
+
+            override fun surfaceCreated(h: SurfaceHolder) { preview() }
+            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
+              stream?.getGlInterface()?.setPreviewResolution(w, ht)
+            }
+            override fun surfaceDestroyed(h: SurfaceHolder) {
+              stream?.let { if (it.isOnPreview) it.stopPreview() }
+            }
+
+            override fun onDestroy() {
+              handler.removeCallbacksAndMessages(null)
+              stream?.release()
+              super.onDestroy()
+            }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MART-Live-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
