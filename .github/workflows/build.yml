@@ -69,8 +69,8 @@ jobs:
             private var stream: GenericStream? = null
             private lateinit var surface: SurfaceView
             private lateinit var live: Button
-            private val overlay = ImageFilterRender()
-            private val ticker = ImageFilterRender()
+            private val overlay = Sprite()
+            private val ticker = Sprite()
             private val handler = Handler(Looper.getMainLooper())
             private val prefs by lazy { getSharedPreferences("mart", MODE_PRIVATE) }
             private var x = 1280f
@@ -143,24 +143,14 @@ jobs:
               }
               stream = s
               preview()
-              s.getGlInterface().addFilter(overlay)
-              s.getGlInterface().addFilter(layers[0])
-              s.getGlInterface().addFilter(strip)
-              s.getGlInterface().addFilter(layers[1])
-              s.getGlInterface().addFilter(layers[2])
-              s.getGlInterface().addFilter(clock)
-              s.getGlInterface().addFilter(badgeLayer)
-              s.getGlInterface().addFilter(logoLayer)
-              s.getGlInterface().addFilter(plate)
-              s.getGlInterface().addFilter(ticker)
-              s.getGlInterface().addFilter(liveLayer)
+              s.getGlInterface().addFilter(screen)
               drawOverlay()
               overlay.setScale(100f, 100f); overlay.setPosition(0f, 0f)
               drawBadge(); drawPlate(); loadLogo(); loadLayers()
               drawTicker()
               ticker.setScale(100f, 18.33f); ticker.setPosition(0f, 81.67f)
               handler.post(object : Runnable {
-                override fun run() { if (!bulletin) drawTicker(); animate(); animateBulletin(); drawLive(); handler.postDelayed(this, 50) }
+                override fun run() { if (!bulletin) drawTicker(); animate(); animateBulletin(); drawLive(); compose(); handler.postDelayed(this, 60) }
               })
             }
 
@@ -219,9 +209,9 @@ jobs:
               overlay.setImage(bmp)
             }
 
-            private val logoLayer = ImageFilterRender()
-            private val badgeLayer = ImageFilterRender()
-            private val plate = ImageFilterRender()
+            private val logoLayer = Sprite()
+            private val badgeLayer = Sprite()
+            private val plate = Sprite()
             private var frames = listOf<Bitmap>()
             private var shownFrame: Bitmap? = null
             private var gen = 0
@@ -229,7 +219,7 @@ jobs:
 
             private fun blank() = Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
 
-            private fun place(f: ImageFilterRender, l: Float, t: Float, w: Float, h: Float) {
+            private fun place(f: Sprite, l: Float, t: Float, w: Float, h: Float) {
               f.setScale(w * 100 / 1280, h * 100 / 720)
               f.setPosition(l * 100 / 1280, t * 100 / 720)
             }
@@ -317,7 +307,7 @@ jobs:
                 val f = frames[((now / 83) % frames.size).toInt()]
                 if (f !== shownFrame) {
                   shownFrame = f
-                  logoLayer.setImage(f.copy(Bitmap.Config.ARGB_8888, false))
+                  logoLayer.setImage(f)
                 }
                 val k = num("logosize") / maxOf(f.width, f.height)
                 if (bulletin) place(logoLayer, (1920 - num("logow") - 30 + slide3) * 2 / 3, 20f, num("logow") * 2 / 3, num("logoh") * 2 / 3)
@@ -409,9 +399,9 @@ jobs:
                 }.show()
             }
 
-            private val layers = List(3) { ImageFilterRender() }
-            private val strip = ImageFilterRender()
-            private val clock = ImageFilterRender()
+            private val layers = List(3) { Sprite() }
+            private val strip = Sprite()
+            private val clock = Sprite()
             private var bulletin = false
             private var introAt = 0L
             private var outroAt = 0L
@@ -421,11 +411,52 @@ jobs:
 
             private val cache = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
             private val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
-            private val liveLayer = ImageFilterRender()
+            private val liveLayer = Sprite()
             private var onAir = false
             private var liveState = ""
             private var clockState = ""
             private var slide3 = 0f
+
+            private class Sprite {
+              var bmp: Bitmap? = null
+              var sx = 100f; var sy = 100f; var px = 0f; var py = 0f
+              fun setImage(b: Bitmap) { bmp = b }
+              fun setScale(x: Float, y: Float) { sx = x; sy = y }
+              fun setPosition(x: Float, y: Float) { px = x; py = y }
+            }
+
+            private val screen = ImageFilterRender()
+            private val painter = java.util.concurrent.Executors.newSingleThreadExecutor()
+            @Volatile private var painting = false
+
+            // all graphics are merged into one picture, so the GPU runs only one filter
+            private fun compose() {
+              if (painting) return
+              val order = listOf(overlay, layers[0], strip, layers[1], layers[2], clock, badgeLayer, logoLayer, plate, ticker, liveLayer)
+              val items = order.mapNotNull { sp ->
+                val b = sp.bmp
+                if (b == null || b.width <= 2) null else {
+                  val l = sp.px * 12.8f
+                  val t = sp.py * 7.2f
+                  b to RectF(l, t, l + sp.sx * 12.8f, t + sp.sy * 7.2f)
+                }
+              }
+              painting = true
+              painter.execute {
+                try {
+                  val out = Bitmap.createBitmap(1280, 720, Bitmap.Config.ARGB_8888)
+                  val c = Canvas(out)
+                  val p = Paint(Paint.FILTER_BITMAP_FLAG)
+                  items.forEach { (b, r) -> if (RectF.intersects(r, RectF(0f, 0f, 1280f, 720f))) c.drawBitmap(b, null, r, p) }
+                  runOnUiThread {
+                    screen.setImage(out)
+                    screen.setScale(100f, 100f)
+                    screen.setPosition(0f, 0f)
+                    painting = false
+                  }
+                } catch (e: Throwable) { painting = false }
+              }
+            }
 
             private fun prepare(u: String): Bitmap? = cache[u] ?: try {
               val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -454,7 +485,7 @@ jobs:
                 runOnUiThread {
                   layers.forEachIndexed { i, f ->
                     val bm = if (bulletin) ready[i] else null
-                    f.setImage(bm?.copy(Bitmap.Config.ARGB_8888, false) ?: blank())
+                    f.setImage(bm ?: blank())
                     place(f, 0f, 0f, 1280f, 720f)
                   }
                 }
@@ -481,6 +512,7 @@ jobs:
             private fun toggleBulletin() {
               val now = SystemClock.elapsedRealtime()
               if (!bulletin) {
+                if ((1..3).all { get("layer" + it).isEmpty() }) toast("কোনো লেয়ার নেই। আগে অনলাইন লেয়ার চাপুন")
                 bulletin = true; introAt = now; outroAt = 0L; hx1 = 1920f; hx2 = 1920f
                 ticker.setImage(blank())
                 drawOverlay(); drawBadge()
@@ -600,7 +632,7 @@ jobs:
                   }
                   e.apply()
                   cache.clear()
-                  runOnUiThread { if (stream != null) { loadLayers(); loadLogo() }; toast("আনা হয়েছে") }
+                  runOnUiThread { if (stream != null) { loadLayers(); loadLogo() }; toast("আনা হয়েছে। লেয়ার আছে: " + (1..3).count { get("layer" + it).isNotEmpty() } + "টি") }
                 } catch (e: Exception) { toast("আনা গেল না: " + e.message) }
               }.start()
             }
